@@ -631,6 +631,8 @@ fn show_fact_annotation_derived(a: FactAnnotation) -> &'static str {
 /// [`tamarin_term::term::show_term`].  Both lists separate their elements
 /// with a bare comma, as Haskell's `showList__` does.
 pub fn show_bl_fact(fa: &Fact<VTerm<Name, BVar<LVar>>>) -> String {
+    #[cfg(test)]
+    count_fact_render();
     let ann: Vec<&str> = fa
         .annotations
         .iter()
@@ -680,6 +682,8 @@ fn pp_ann(ann: &BTreeSet<FactAnnotation>) -> Doc {
 /// `MALFORMED-` followed by HS's derived `show tag`
 /// (Theory/Model/Fact.hs).
 pub fn pretty_fact<T>(pp_term: &dyn Fn(&T) -> Doc, fa: &Fact<T>) -> Doc {
+    #[cfg(test)]
+    count_fact_render();
     let head = if fact_tag_arity(&fa.tag) == fa.terms.len() {
         show_fact_tag(&fa.tag)
     } else {
@@ -691,6 +695,29 @@ pub fn pretty_fact<T>(pp_term: &dyn Fn(&T) -> Doc, fa: &Fact<T>) -> Doc {
 /// HS `prettyLNFact = prettyFact prettyNTerm` (Theory/Model/Fact.hs).
 pub fn pretty_lnfact(fa: &LNFact) -> Doc {
     pretty_fact(&|t: &LNTerm| tamarin_term::pretty::pretty_nterm(t), fa)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many facts this thread has rendered through [`pretty_fact`] or
+    /// [`show_bl_fact`].  Thread-local, so tests running in parallel do not
+    /// see each other's renders.
+    static FACT_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_fact_render() {
+    FACT_RENDERS.with(|n| n.set(n.get() + 1));
+}
+
+/// `f()`, and how many facts it rendered through [`pretty_fact`] or
+/// [`show_bl_fact`].  Lets a test check that a pass renders only the facts
+/// it reports.
+#[cfg(test)]
+pub(crate) fn counting_fact_renders<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = FACT_RENDERS.with(std::cell::Cell::get);
+    let result = f();
+    (result, FACT_RENDERS.with(std::cell::Cell::get) - before)
 }
 
 #[cfg(test)]

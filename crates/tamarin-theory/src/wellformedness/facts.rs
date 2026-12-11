@@ -55,22 +55,34 @@ pub fn fact_reports(thy: &Theory) -> WfReport {
 // theoryFacts
 // =============================================================================
 
-/// One cell of HS `theoryFacts`: the fact as the report renders it, paired
+/// One cell of HS `theoryFacts`: the fact the report renders, paired
 /// with `factInfo fa = (factTag fa, factArity fa, factMultiplicity fa)`
 /// (Wellformedness.hs).
-struct FactCell {
-    pp: Doc,
+///
+/// The cell keeps the fact, not its `Doc`.  HS's `prettyLNFact fa` is a
+/// lazy thunk that only a report forces; building every fact's `Doc` up
+/// front costs time superlinear in its size and, for facts over very large
+/// terms, overflows the stack of the thread that loads the theory.
+struct FactCell<'a> {
+    fact: CellFact<'a>,
     tag: FactTag,
     arity: usize,
     multiplicity: Multiplicity,
 }
 
-impl FactCell {
+/// Where a [`FactCell`] comes from, which picks how [`FactCell::pp`]
+/// renders it.
+enum CellFact<'a> {
+    Rule(&'a LNFact),
+    Lemma(&'a Fact<BLNTerm>),
+}
+
+impl<'a> FactCell<'a> {
     /// HS `extFactInfo fa = (prettyLNFact fa, factInfo fa)`
     /// (Wellformedness.hs).
-    fn of_rule_fact(fa: &LNFact) -> Self {
+    fn of_rule_fact(fa: &'a LNFact) -> Self {
         FactCell {
-            pp: pretty_lnfact(fa),
+            fact: CellFact::Rule(fa),
             tag: fa.tag,
             arity: fact_tag_arity(&fa.tag),
             multiplicity: fact_tag_multiplicity(&fa.tag),
@@ -79,12 +91,21 @@ impl FactCell {
 
     /// HS `theoryFacts`'s `LemmaItem` cell, `(text (show fa), factInfo fa)`
     /// (Wellformedness.hs).
-    fn of_lemma_fact(fa: &Fact<BLNTerm>) -> Self {
+    fn of_lemma_fact(fa: &'a Fact<BLNTerm>) -> Self {
         FactCell {
-            pp: Doc::text(show_bl_fact(fa)),
+            fact: CellFact::Lemma(fa),
             tag: fa.tag,
             arity: fact_tag_arity(&fa.tag),
             multiplicity: fact_tag_multiplicity(&fa.tag),
+        }
+    }
+
+    /// The fact as the report renders it: `prettyLNFact fa` for a rule
+    /// fact, `text (show fa)` for a lemma fact.
+    fn pp(&self) -> Doc {
+        match self.fact {
+            CellFact::Rule(fa) => pretty_lnfact(fa),
+            CellFact::Lemma(fa) => Doc::text(show_bl_fact(fa)),
         }
     }
 }
@@ -114,8 +135,8 @@ fn rule_facts<I>(ru: &Rule<I>) -> impl Iterator<Item = &LNFact> {
 /// (`applyMacroInLemma` runs in `closeTheoryItem`, CloseRule.hs);
 /// `Lemma::original_formula` is exactly that formula.
 ///
-fn theory_facts(thy: &Theory) -> Vec<(String, Vec<FactCell>)> {
-    let mut out: Vec<(String, Vec<FactCell>)> = Vec::new();
+fn theory_facts(thy: &Theory) -> Vec<(String, Vec<FactCell<'_>>)> {
+    let mut out: Vec<(String, Vec<FactCell<'_>>)> = Vec::new();
     for ru in &thy.intruder_rules {
         out.push((
             format!(
@@ -160,7 +181,7 @@ const RESERVED_FACT_NAMES: &[&str] = &["fr", "ku", "kd", "out", "in"];
 
 /// HS `show` of `factInfo fa` — the derived `Show` of the `(FactTag, Int,
 /// Multiplicity)` triple, each component at precedence 0 inside parentheses.
-fn show_derived_fact_info(cell: &FactCell) -> String {
+fn show_derived_fact_info(cell: &FactCell<'_>) -> String {
     format!(
         "({},{},{})",
         show_fact_tag_derived(&cell.tag),
@@ -171,7 +192,7 @@ fn show_derived_fact_info(cell: &FactCell) -> String {
 
 /// HS `reservedFactName` (Wellformedness.hs): the body a reserved-named
 /// `ProtoFact` contributes, `ppFa $-$ text ("show:" ++ show info)`.
-fn reserved_fact_name(cell: &FactCell) -> Option<Doc> {
+fn reserved_fact_name(cell: &FactCell<'_>) -> Option<Doc> {
     let FactTag::Proto(_, name, _) = cell.tag else {
         return None;
     };
@@ -179,15 +200,14 @@ fn reserved_fact_name(cell: &FactCell) -> Option<Doc> {
         return None;
     }
     Some(
-        cell.pp
-            .clone()
+        cell.pp()
             .above_g(Doc::text(format!("show:{}", show_derived_fact_info(cell)))),
     )
 }
 
 /// HS `reservedReport` (Wellformedness.hs): one entry per origin whose
 /// facts include a reserved-named `ProtoFact`.
-fn reserved_report(facts: &[(String, Vec<FactCell>)]) -> WfReport {
+fn reserved_report(facts: &[(String, Vec<FactCell<'_>>)]) -> WfReport {
     let mut out = Vec::new();
     for (origin, cells) in facts {
         let errs: Vec<Doc> = cells.iter().filter_map(reserved_fact_name).collect();
@@ -376,12 +396,12 @@ const MULTIP_ISSUE_MSG: &str =
 
 /// One group of HS's `groupOn factIdentifier`: the origin and the cell of
 /// every fact whose lowercased fact name is the group's.
-type Clash<'a> = Vec<(&'a str, &'a FactCell)>;
+type Clash<'a> = Vec<(&'a str, &'a FactCell<'a>)>;
 
 /// HS `factUsage` (Wellformedness.hs): one entry per issue kind that
 /// any clash group exhibits, in HS's `capIssues ++ arityIssues ++
 /// multipIssues` order.
-fn fact_usage(facts: &[(String, Vec<FactCell>)]) -> WfReport {
+fn fact_usage(facts: &[(String, Vec<FactCell<'_>>)]) -> WfReport {
     // HS `groupOn factIdentifier $ sortOn factIdentifier theoryFacts'`
     // (Wellformedness.hs): the groups come out in lowercased-name
     // order, and `sortOn` is stable, so each keeps its `theoryFacts` order.
@@ -437,7 +457,7 @@ fn fact_usage(facts: &[(String, Vec<FactCell>)]) -> WfReport {
 /// than one distinct value.
 fn with_issue<'a, T: Ord>(
     clashes: &[&'a Clash<'a>],
-    project: impl Fn(&FactCell) -> T,
+    project: impl Fn(&FactCell<'_>) -> T,
 ) -> Vec<&'a Clash<'a>> {
     clashes
         .iter()
@@ -461,7 +481,7 @@ fn fact_clash_block(
     title: &str,
     intro: &str,
     clashes: &[&Clash<'_>],
-    detail: &dyn Fn(&FactCell) -> String,
+    detail: &dyn Fn(&FactCell<'_>) -> String,
 ) -> WfError {
     let mut msg = underline_topic(title);
     msg.push('\n');
@@ -483,13 +503,13 @@ fn fact_clash_block(
 /// HS `formatCapIssue` / `formatArityIssue` / `formatMultipIssue`
 /// (Wellformedness.hs), which differ only in `detail`:
 /// `text ("Fact `" ++ name ++ "':\n") $-$ nest 2 (numbered' items) $-$ text ""`.
-fn format_clash(clash: &Clash<'_>, detail: &dyn Fn(&FactCell) -> String) -> Doc {
+fn format_clash(clash: &Clash<'_>, detail: &dyn Fn(&FactCell<'_>) -> String) -> Doc {
     // HS `name clash`: the lowercased `factTagName` of the group's first fact.
     let name = fact_tag_name(&clash[0].1.tag).to_lowercase();
     let items: Vec<Doc> = clash
         .iter()
         .map(|(origin, cell)| {
-            Doc::text(format!("{origin}, {}", detail(cell))).above_g(cell.pp.clone().nest(2))
+            Doc::text(format!("{origin}, {}", detail(cell))).above_g(cell.pp().nest(2))
         })
         .collect();
     Doc::text(format!("Fact `{name}':\n"))
@@ -620,3 +640,7 @@ fn fact_lhs_occur_no_rhs(thy: &Theory) -> Vec<WfError> {
 
     vec![WfError::new(title, s)]
 }
+
+#[cfg(test)]
+#[path = "facts_tests.rs"]
+mod tests;
